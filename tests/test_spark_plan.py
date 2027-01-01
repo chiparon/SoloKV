@@ -1,5 +1,6 @@
 """Regression coverage for the GB10 unified-memory preflight."""
 import os
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,37 @@ class SparkProbeTests(unittest.TestCase):
         self.assertEqual((hw.gpu_free_gib, hw.gpu_total_gib), (8, 16))
         self.assertFalse(hw.unified_memory)
         self.assertIsNone(self.probe("[N/A], [N/A], unknown", None).gpu_free_gib)
+
+    def test_shared_limit(self):
+        cuda = subprocess.CompletedProcess([], 0, "25636929536 130663723008")
+        snapshot = "MemTotal: 127601312 kB\nMemAvailable: 34812723 kB\n"
+        with patch.object(Path, "read_text", return_value=snapshot):
+            hw = self.probe("[N/A], [N/A], NVIDIA GB10", cuda, SOLOKV_SHARED_LIMIT_GIB="95")
+        self.assertAlmostEqual(hw.gpu_free_gib, 6.51, places=2)
+        model = plan.ModelInfo("mock", 22.33, 12.98, 262144, False, "test")
+        with patch.object(plan, "load_model_info", return_value=model):
+            with self.assertRaisesRegex(plan.InsufficientMemoryError, "no shared memory"):
+                plan.plan_serve("mock", hw=hw, allow_offload=True)
+            model.cpu_weight_gib = 0
+            model.gpu_weight_gib = None
+            with self.assertRaisesRegex(plan.InsufficientMemoryError, "unknown model size"):
+                plan.plan_serve("mock", hw=hw)
+
+    def test_invalid_limit_or_snapshot(self):
+        with patch.object(Path, "read_text", return_value="MemTotal: 123 kB"):
+            for value in ("nan", "-1", "bad", "95"):
+                with self.assertRaises(plan.InsufficientMemoryError):
+                    plan._shared_headroom_gib(value)
+
+    def test_dry_run_leaves_sidecars_in_place(self):
+        from solokv.cli import _cmd_serve, build_parser
+        args = build_parser().parse_args(["serve", "Qwen4-35B-A3B-SoloKV-INT4", "--dry-run"])
+        with patch("solokv.cli._relocate_root_solokv_files") as move, \
+             patch.object(plan, "probe_hardware", return_value=plan.Hardware(96, 96, 64)), \
+             patch("os.execvpe") as launch:
+            self.assertEqual(_cmd_serve(args, []), 0)
+            move.assert_not_called()
+            launch.assert_not_called()
 
 
 if __name__ == "__main__":

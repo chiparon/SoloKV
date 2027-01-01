@@ -91,6 +91,7 @@ class Hardware:
     gpu_real_total_gib: float | None = None
     vram_cap_gib: float | None = None
     unified_memory: bool = False
+    shared_headroom_gib: float | None = None
 
     def __post_init__(self) -> None:
         if self.gpu_real_total_gib is None:
@@ -267,6 +268,29 @@ def _query_ram_avail_gib() -> float | None:
     return None
 
 
+def _shared_headroom_gib(limit: str) -> float:
+    """Remaining space below a host-wide MemTotal - MemAvailable limit."""
+    try:
+        cap = float(limit)
+        if not math.isfinite(cap) or cap <= 0:
+            raise ValueError
+        fields = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith(("MemTotal:", "MemAvailable:")):
+                key, value, unit = line.split()
+                if unit != "kB":
+                    raise ValueError
+                fields[key] = int(value)
+        total, avail = fields["MemTotal:"], fields["MemAvailable:"]
+        if not 0 <= avail <= total or total == 0:
+            raise ValueError
+    except (ValueError, KeyError, OSError) as exc:
+        raise InsufficientMemoryError(
+            "SOLOKV_SHARED_LIMIT_GIB requires a positive GiB limit and valid Linux /proc/meminfo."
+        ) from exc
+    return max(0.0, cap - (total - avail) * 1024 / GiB)
+
+
 def probe_hardware() -> Hardware:
     """Measures free/total VRAM and available host RAM without importing torch."""
     free, real_total, name = _query_nvidia_smi()
@@ -282,11 +306,17 @@ def probe_hardware() -> Hardware:
     unified = name == "NVIDIA GB10"
     if unified and ram is not None and free is not None:
         free = min(free, ram)
+    limit = os.environ.get("SOLOKV_SHARED_LIMIT_GIB")
+    headroom = None
+    if unified and limit is not None and free is not None:
+        headroom = _shared_headroom_gib(limit)
+        free = min(free, headroom)
     return Hardware(
         gpu_free_gib=free, gpu_total_gib=total, ram_avail_gib=ram,
         is_wsl=_is_wsl(), is_windows=(sys.platform == "win32"), gpu_name=name,
         gpu_real_total_gib=real_total, vram_cap_gib=vcap,
         unified_memory=unified,
+        shared_headroom_gib=headroom,
     )
 
 
@@ -638,6 +668,12 @@ def plan_serve(
         m = dict(measured, kv_pool_gib=round(kv, 3))
         return ServePlan(profile, util, length, chosen, args, offload, list(warn or []), m, mtp_enabled=mtp_on)
 
+    if hw.unified_memory and util <= 0:
+        raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib,
+                       "no shared memory budget remains after reservations.", False)
+    if hw.shared_headroom_gib is not None and per_gpu_w is None:
+        raise _refusal(hw, info, 0.0, info.cpu_weight_gib,
+                       "unknown model size under SOLOKV_SHARED_LIMIT_GIB.", False)
     if per_gpu_w is None:
         return _plan("full", target_len, [], warn=[
             f"Unknown weight size for `{model}`: skipping the fit check and letting vLLM profile memory."

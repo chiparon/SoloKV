@@ -217,7 +217,6 @@ def _cmd_serve(args: argparse.Namespace, extra: list[str]) -> int:
     from .plan import InsufficientMemoryError, discover_local_tier_rows, format_vllm_command, normalize_tier, plan_serve
 
     model, hub = resolve_model_ref(args.model, args.hub)
-    _relocate_root_solokv_files(model)
     try:
         tier = normalize_tier(args.tier)
     except ValueError as exc:
@@ -290,6 +289,7 @@ def _cmd_serve(args: argparse.Namespace, extra: list[str]) -> int:
     if exe is None:
         print(INSTALL_HINT, file=sys.stderr)
         return 1
+    _relocate_root_solokv_files(model)
     env = dict(os.environ, **env_set)
     os.execvpe(exe, [exe, *cmd[1:]], env)
     return 0  # unreachable
